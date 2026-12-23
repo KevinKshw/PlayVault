@@ -62,8 +62,7 @@ jobs:
 
             - **Windows**：提供 `.msi`、`-setup.exe` 安装包以及 `_x64_portable.exe` 免安装便携版（未签名版本首次启动若提示 SmartScreen，请点击「更多信息 → 仍要运行」）
             - **macOS**：提供 Apple Silicon（`aarch64`）与 Intel（`x86_64`）`.dmg` 安装包（若提示来自未识别开发者，请在「系统设置 → 隐私与安全性」中允许打开）
-            - 新增应用内 **一键下载并配置 FFmpeg** 及自动重启校验闭环
-            - 新增 QuickTime 风格 **视频时长裁剪（Trim）**、草稿持久化与批量导出 MP4
+            - **v0.1.1 修复**：修复 HDR → SDR 裁剪转码 `zscale` 色彩空间报错（`code 3074`）及精准报错提取、并发排空 stderr；修复 Windows「在文件夹中显示」混合斜杠与引号导致无法定位的问题
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

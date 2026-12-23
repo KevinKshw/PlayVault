@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -609,12 +609,16 @@ pub fn build_transcode_args(
     );
 
     let mut vf_parts: Vec<String> = Vec::new();
+    if is_hdr && !matches!(preset, ExportPreset::HdrMaster) {
+        // Explicit HDR10 input & BT.709 output colorspace metadata avoids zimg code 3074 errors
+        // (especially after -ss keyframe seeking on VP9 10-bit WebM clips).
+        vf_parts.push(
+            "zscale=pin=bt2020:min=bt2020nc:tin=smpte2084:rin=tv:p=bt709:t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p"
+                .into(),
+        );
+    }
     if matches!(preset, ExportPreset::FastShare1080p) {
         vf_parts.push("scale=-2:1080".into());
-    }
-    if is_hdr && !matches!(preset, ExportPreset::HdrMaster) {
-        // Safe HDR -> SDR filter that works across standard FFmpeg builds
-        vf_parts.push("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p".into());
     }
     if !vf_parts.is_empty() {
         args.push("-vf".into());
@@ -698,6 +702,17 @@ pub fn build_transcode_args(
                 args.extend(["-b:v", "28M"].map(Into::into));
             }
             args.extend(["-pix_fmt", "yuv420p"].map(Into::into));
+            if is_hdr {
+                args.extend(
+                    [
+                        "-color_primaries", "bt709",
+                        "-color_trc", "bt709",
+                        "-colorspace", "bt709",
+                        "-color_range", "tv",
+                    ]
+                    .map(Into::into),
+                );
+            }
         }
         ExportPreset::FastShare1080p => {
             if effective_encoder.contains("nvenc") {
@@ -708,6 +723,17 @@ pub fn build_transcode_args(
                 args.extend(["-b:v", "10M"].map(Into::into));
             }
             args.extend(["-pix_fmt", "yuv420p"].map(Into::into));
+            if is_hdr {
+                args.extend(
+                    [
+                        "-color_primaries", "bt709",
+                        "-color_trc", "bt709",
+                        "-colorspace", "bt709",
+                        "-color_range", "tv",
+                    ]
+                    .map(Into::into),
+                );
+            }
         }
     }
 
@@ -802,14 +828,37 @@ pub fn verify_transcoded_metadata(
 }
 
 pub(crate) fn extract_ffmpeg_error_line(stderr: &str) -> Option<String> {
-    let error_keywords = ["error", "invalid", "failed", "cannot", "unable", "no such"];
+    let ignore_substrings = [
+        "qavg:",
+        "conversion failed",
+        "nothing was written into output file",
+        "could not open encoder before eof",
+        "task finished with error",
+        "terminating thread with error",
+        "error while filtering",
+        "error sending frames to consumers",
+        "last message repeated",
+    ];
+    let error_keywords = [
+        "error",
+        "invalid",
+        "failed",
+        "cannot",
+        "unable",
+        "no such",
+        "permission denied",
+        "code ",
+        "no path between",
+    ];
+    let is_ignored = |lower: &str| ignore_substrings.iter().any(|ig| lower.contains(ig));
+
     let keyword_match = stderr.lines().rev().find_map(|line| {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("qavg:") {
+        if is_ignored(&lower) {
             return None;
         }
         if error_keywords.iter().any(|kw| lower.contains(kw)) {
@@ -821,6 +870,19 @@ pub(crate) fn extract_ffmpeg_error_line(stderr: &str) -> Option<String> {
     if keyword_match.is_some() {
         return keyword_match;
     }
+
+    let fallback = stderr.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_ignored(&trimmed.to_ascii_lowercase()) {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
+    if fallback.is_some() {
+        return fallback;
+    }
+
     stderr.lines().rev().find_map(|line| {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("qavg:") {
@@ -922,6 +984,15 @@ pub async fn run_transcode_task(
     let duration_us = expected_duration_sec * 1_000_000.0;
     let mut last_speed: Option<String> = None;
 
+    // Drain stderr concurrently to avoid pipe deadlocks on verbose FFmpeg logs.
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -960,8 +1031,8 @@ pub async fn run_transcode_task(
         }
     }
 
-    let status = match child.wait_with_output().await {
-        Ok(out) => out,
+    let exit_status = match child.wait().await {
+        Ok(st) => st,
         Err(e) => {
             emit(TranscodeProgressEvent {
                 task_id,
@@ -979,8 +1050,13 @@ pub async fn run_transcode_task(
         }
     };
 
-    if !status.status.success() {
-        let stderr = String::from_utf8_lossy(&status.stderr);
+    let stderr_bytes = match stderr_handle {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    if !exit_status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let tail = extract_ffmpeg_error_line(&stderr)
             .unwrap_or_else(|| "未知转码错误".to_string());
         emit(TranscodeProgressEvent {
@@ -1267,5 +1343,58 @@ mod tests {
         let mut full_meta = ok_meta.clone();
         full_meta.duration_sec = 59.5;
         assert!(verify_transcoded_metadata(&full_meta, &untrimmed, ExportPreset::HdrMaster, "hevc_nvenc").is_ok());
+    }
+
+    #[test]
+    fn test_build_sdr_hdr_tonemap_args_explicit_input_colorspace() {
+        let sdr = build_transcode_args(
+            "in.webm",
+            "out_trim.mp4",
+            ExportPreset::SdrCompatible,
+            "libx264",
+            true,
+            Some(5.0),
+            Some(20.0),
+        );
+        let vf_sdr = pair_value(&sdr, "-vf").expect("sdr -vf present");
+        assert!(vf_sdr.contains("zscale=pin=bt2020:min=bt2020nc:tin=smpte2084:rin=tv:p=bt709:t=linear:npl=100"));
+        assert_eq!(pair_value(&sdr, "-color_primaries"), Some("bt709"));
+        assert_eq!(pair_value(&sdr, "-color_trc"), Some("bt709"));
+        assert_eq!(pair_value(&sdr, "-colorspace"), Some("bt709"));
+        assert_eq!(pair_value(&sdr, "-color_range"), Some("tv"));
+
+        let fast = build_transcode_args(
+            "in.webm",
+            "out_trim.mp4",
+            ExportPreset::FastShare1080p,
+            "libx264",
+            true,
+            Some(5.0),
+            Some(20.0),
+        );
+        let vf_fast = pair_value(&fast, "-vf").expect("fast -vf present");
+        let tonemap_pos = vf_fast.find("format=yuv420p").expect("tonemap ends with yuv420p");
+        let scale_pos = vf_fast.find("scale=-2:1080").expect("scale present");
+        assert!(scale_pos > tonemap_pos, "scale should run after HDR->SDR tonemap");
+        assert_eq!(pair_value(&fast, "-color_primaries"), Some("bt709"));
+    }
+
+    #[test]
+    fn test_extract_ffmpeg_error_line_skips_generic_conversion_failed() {
+        let stderr = "\
+[Parsed_zscale_0 @ 000001] code 3074: no path between colorspaces
+    Last message repeated 9 times
+[vf#0:0 @ 000001] Error while filtering: Generic error in an external library
+[vf#0:0 @ 000001] Task finished with error: Generic error in an external library
+[vf#0:0 @ 000001] Terminating thread with error: Generic error in an external library
+[vost#0:0/h264_nvenc @ 000001] Could not open encoder before EOF
+[out#0/mp4 @ 000001] Nothing was written into output file, because at least one of its streams received no packets.
+[aac @ 000001] Qavg: 0.044
+Conversion failed!
+";
+        assert_eq!(
+            extract_ffmpeg_error_line(stderr).as_deref(),
+            Some("[Parsed_zscale_0 @ 000001] code 3074: no path between colorspaces")
+        );
     }
 }

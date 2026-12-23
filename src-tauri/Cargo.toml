@@ -1,6 +1,6 @@
 [package]
 name = "playvault"
-version = "0.1.0"
+version = "0.1.1"
 description = "PlayVault (游影库) — Console Media Library & 4K HDR Transcoder"
 edition = "2021"
 

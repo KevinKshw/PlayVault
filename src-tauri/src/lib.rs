@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Semaphore;
 
 pub struct AppState {
@@ -523,42 +524,72 @@ async fn generate_media_preview_assets(
     Ok(assets)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn normalize_reveal_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if cfg!(target_os = "windows") {
+        trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    if cfg!(target_os = "windows") {
+        stripped.replace('/', "\\")
+    } else {
+        stripped.to_string()
+    }
+}
+
 #[tauri::command]
-fn reveal_in_folder(path: String) -> Result<(), AppError> {
-    let target = Path::new(&path);
+fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), AppError> {
+    let trimmed = path.trim();
+    let target = Path::new(trimmed);
     if !target.exists() {
-        return Err(AppError::NotFound(format!("文件或目录不存在: {}", path)));
+        return Err(AppError::NotFound(format!("文件或目录不存在: {}", trimmed)));
+    }
+
+    let resolved = std::fs::canonicalize(target)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| trimmed.to_string());
+    let normalized = normalize_reveal_path(&resolved);
+
+    // Prefer Tauri opener native reveal (uses SHOpenFolderAndSelectItems on Windows / Finder on macOS).
+    if app.opener().reveal_item_in_dir(&normalized).is_ok() {
+        return Ok(());
     }
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         if target.is_file() {
             std::process::Command::new("explorer")
-                .arg(format!("/select,{}", path))
+                .raw_arg(format!("/select,\"{}\"", normalized))
                 .spawn()?;
         } else {
-            std::process::Command::new("explorer").arg(&path).spawn()?;
+            std::process::Command::new("explorer")
+                .arg(&normalized)
+                .spawn()?;
         }
     }
     #[cfg(target_os = "macos")]
     {
         if target.is_file() {
             std::process::Command::new("open")
-                .args(["-R", &path])
+                .args(["-R", &normalized])
                 .spawn()?;
         } else {
-            std::process::Command::new("open").arg(&path).spawn()?;
+            std::process::Command::new("open").arg(&normalized).spawn()?;
         }
     }
     #[cfg(target_os = "linux")]
     {
-        let dir = if target.is_file() {
-            target
+        let norm_path = Path::new(&normalized);
+        let dir = if norm_path.is_file() {
+            norm_path
                 .parent()
                 .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.clone())
+                .unwrap_or_else(|| normalized.clone())
         } else {
-            path
+            normalized
         };
         std::process::Command::new("xdg-open").arg(&dir).spawn()?;
     }
@@ -730,4 +761,31 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_reveal_path;
+
+    #[test]
+    fn test_normalize_reveal_path() {
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                normalize_reveal_path(r"E:/PS5_Exports\影之刃零_trim.mp4"),
+                r"E:\PS5_Exports\影之刃零_trim.mp4"
+            );
+            assert_eq!(
+                normalize_reveal_path(r"\\?\E:\PS5_Exports\God of War_trim.mp4"),
+                r"E:\PS5_Exports\God of War_trim.mp4"
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(
+                normalize_reveal_path(" /Users/demo/Exports/clip_trim.mp4 "),
+                "/Users/demo/Exports/clip_trim.mp4"
+            );
+        }
+    }
 }
