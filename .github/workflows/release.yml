@@ -1,0 +1,80 @@
+name: Release PlayVault
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            args: ''
+            target: ''
+          - platform: macos-latest
+            args: '--target aarch64-apple-darwin'
+            target: 'aarch64-apple-darwin'
+          - platform: macos-latest
+            args: '--target x86_64-apple-darwin'
+            target: 'x86_64-apple-darwin'
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build and publish Tauri installers
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'PlayVault v__VERSION__'
+          releaseBody: |
+            ## PlayVault（游影库）发布说明
+
+            - **Windows**：提供 `.msi`、`-setup.exe` 安装包以及 `_x64_portable.exe` 免安装便携版（未签名版本首次启动若提示 SmartScreen，请点击「更多信息 → 仍要运行」）
+            - **macOS**：提供 Apple Silicon（`aarch64`）与 Intel（`x86_64`）`.dmg` 安装包（若提示来自未识别开发者，请在「系统设置 → 隐私与安全性」中允许打开）
+            - 新增应用内 **一键下载并配置 FFmpeg** 及自动重启校验闭环
+            - 新增 QuickTime 风格 **视频时长裁剪（Trim）**、草稿持久化与批量导出 MP4
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}
+
+      - name: Upload Windows portable executable
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $portable = "PlayVault_${version}_x64_portable.exe"
+          Copy-Item "src-tauri/target/release/playvault.exe" $portable -Force
+          gh release upload "v${version}" $portable --clobber

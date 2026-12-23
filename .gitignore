@@ -1,0 +1,64 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build artifacts
+dist/
+dist-ssr/
+release/
+promo-video/
+docs/promo/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local cache, SQLite databases & encrypted credentials
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
+*.db
+*.db-shm
+*.db-wal
+psn_credentials.enc
+psn_credentials.enc.tmp
+cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Exported / test media files
+*.mp4
+*.webm
+*.mkv
+*.mov
+*.jpg
+*.jpeg
+*.png
+*.webp
+
+# Keep required app icons & README showcase images tracked
+!src-tauri/icons/*.png
+!src-tauri/icons/*.ico
+!src-tauri/icons/*.icns
+!public/app-icon.png
+!docs/images/*.png
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
